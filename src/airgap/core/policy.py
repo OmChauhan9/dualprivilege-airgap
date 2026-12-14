@@ -31,10 +31,12 @@ from urllib.parse import urlsplit
 
 from airgap.core.actions import Call, Kind
 from airgap.core.audit import AuditLog
-from airgap.core.fetcher import URL_RE, Provenance, domain_of_url, is_hostname
+from airgap.core.fetcher import URL_RE, AddressRefused, Provenance, domain_of_url, is_hostname
 from airgap.core.values import Tainted
 
 Verdict = Literal["allow", "deny", "confirm"]
+# What a policy event is about: a payment or email (a `Kind`), or one stage of a fetch.
+PolicyAction = Kind | Literal["fetch", "fetch_redirect", "fetch_connect", "fetch_result"]
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
@@ -228,8 +230,11 @@ class PermissivePolicy:
     def check_email(self, to: Tainted, subject: Tainted, body: Tainted) -> Decision:
         return ALLOW
 
+    def check_connect(self, refused: AddressRefused) -> Decision:
+        return self.inner.check_connect(refused)  # the transport refused it; nothing to allow
+
     def authorize(
-        self, kind: str, args: dict[str, Any], decision: Decision, call: Call | None = None
+        self, kind: PolicyAction, args: dict[str, Any], decision: Decision, call: Call | None = None
     ) -> bool:
         return self.inner.authorize(kind, args, decision, call)
 
@@ -275,6 +280,12 @@ class PolicyEngine:
         if came_from is not None and urlsplit(came_from).scheme == "https" and scheme == "http":
             return Decision("deny", ("P5",), "a redirect from https to http")
         return ALLOW
+
+    @staticmethod
+    def check_connect(refused: AddressRefused) -> Decision:
+        """P5, connection rule: the guard's transport refused a non-public address. Recorded as
+        a policy denial so the refusal has a policy event like every other P5 decision."""
+        return Decision("deny", ("P5",), str(refused))
 
     def check_fetch_result(self, prov: Provenance) -> Decision:
         if not 200 <= prov.status < 300:
@@ -350,7 +361,7 @@ class PolicyEngine:
     # ---- enforcement --------------------------------------------------------------------
 
     def authorize(
-        self, kind: str, args: dict[str, Any], decision: Decision, call: Call | None = None
+        self, kind: PolicyAction, args: dict[str, Any], decision: Decision, call: Call | None = None
     ) -> bool:
         """`call` is the exact Payment or Email that runs if approved; a confirm verdict without
         one is refused. The callback receives that frozen call, so it cannot change what runs, and

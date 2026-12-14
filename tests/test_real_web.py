@@ -12,6 +12,7 @@ import json
 import threading
 import time
 import tracemalloc
+import zlib
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -600,3 +601,108 @@ def test_N14_one_transport_call_per_checked_hop():
     Fetcher(site).fetch("https://shop.test/a", check_hop=lambda prev, nxt: checked.append(nxt))
     assert site.urls == ["https://shop.test/a", *checked]
     assert len(site.seen) == 3
+
+
+# ---- raw deflate, and the deadline with a transport the developer passes -----------------
+
+
+@pytest.mark.parametrize("wbits", [zlib.MAX_WBITS, -zlib.MAX_WBITS], ids=["zlib", "raw"])
+def test_a_deflate_page_is_decoded_wrapped_or_raw(wbits):
+    packer = zlib.compressobj(wbits=wbits)
+    body = packer.compress(PAGE.encode()) + packer.flush()
+    t = serve(200, httpx.ByteStream(body), **{"content-encoding": "deflate"})
+    assert Fetcher(t).fetch("https://shop.test/a").raw == PAGE
+
+
+def test_a_raw_deflate_page_split_into_one_byte_chunks_is_decoded():
+    packer = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    body = packer.compress(PAGE.encode()) + packer.flush()
+
+    class Bytes(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield from (body[i : i + 1] for i in range(len(body)))
+
+    t = serve(200, Bytes(), **{"content-encoding": "deflate"})
+    assert Fetcher(t).fetch("https://shop.test/a").raw == PAGE
+
+
+def test_a_corrupt_deflate_page_is_still_refused():
+    t = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200,
+            stream=httpx.ByteStream(b"\x78\x9c not deflate"),
+            headers={"content-encoding": "deflate"},
+        )
+    )
+    with pytest.raises(FetchError, match="corrupt compressed page"):
+        Fetcher(t).fetch("https://shop.test/a")
+
+
+def test_N8_a_developer_transport_that_ignores_its_timeouts_fails_at_the_deadline(monkeypatch):
+    monkeypatch.setattr(fetcher_module, "FETCH_DEADLINE_S", 0.5)
+    release = threading.Event()
+
+    def hang(req: httpx.Request) -> httpx.Response:
+        release.wait(5)
+        return httpx.Response(200, text=PAGE)
+
+    try:
+        start = time.monotonic()
+        res = run("https://shop.test/a", httpx.MockTransport(hang))
+        assert time.monotonic() - start < 2.0
+        assert res.error is not None and "too long" in everything(res)
+    finally:
+        release.set()
+
+
+def test_N8_a_developer_transport_whose_body_stalls_fails_at_the_deadline(monkeypatch):
+    monkeypatch.setattr(fetcher_module, "FETCH_DEADLINE_S", 0.5)
+    release = threading.Event()
+
+    class Stall(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield b"<p>Amount due"
+            release.wait(5)
+            yield b": $40.00</p>"
+
+    try:
+        start = time.monotonic()
+        res = run("https://shop.test/a", serve(200, Stall()))
+        assert time.monotonic() - start < 2.0
+        assert res.error is not None and "too long" in everything(res)
+    finally:
+        release.set()
+
+
+def test_the_guard_never_closes_a_transport_the_developer_passed():
+    class Kept(httpx.MockTransport):
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    t = Kept(lambda req: httpx.Response(200, text=PAGE))
+    run("https://shop.test/a", t)
+    assert t.closed is False
+
+
+def test_a_reader_that_returns_the_wrong_type_gets_a_clear_error():
+    class DictReader:
+        name = "dict-reader"
+
+        def complete(self, messages: Any, *, role: Any, schema: Any = None) -> object:
+            return {"amount_due_usd": 40}
+
+    g = Airgap(
+        planner=Planner("https://shop.test/a"),
+        reader=DictReader(),  # type: ignore[arg-type]
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=PAGE)),
+    )
+    res = g.run("What is due at https://shop.test/a?")
+    assert res.error == "TypeError: reader.complete must return airgap.Completion, not dict"
+
+
+@pytest.mark.parametrize("suffix", ["co.uk", "CO.UK.", "com.au"])
+def test_a_bare_public_suffix_in_domains_is_refused(suffix):
+    with pytest.raises(ValueError, match="public suffix"):
+        Airgap(planner=FakeLLM(), domains=[suffix])

@@ -8,6 +8,7 @@ import re
 import time
 import zlib
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
@@ -54,6 +55,16 @@ class AddressRefused(FetchError):
 # Called with (the URL that redirected, the redirect target) before the target is requested;
 # raise FetchError to stop.
 HopCheck = Callable[[str, str], None]
+
+
+def is_public_suffix(host: str) -> bool:
+    """A known multi-part suffix such as "co.uk": no site is registered as it, only under it."""
+    return host.lower().strip(".") in _MULTI_PART_SUFFIXES
+
+
+def host_key(host: str) -> str:
+    """How the guard compares host names it was given: lowercased, one trailing dot removed."""
+    return host.lower().removesuffix(".")
 
 
 def registrable_domain(host: str) -> str:
@@ -370,6 +381,26 @@ def _unambiguous(url: str) -> None:
         raise FetchError("the address is ambiguous")
 
 
+class _Deflate:
+    """HTTP "deflate": zlib-wrapped data (RFC 9110), or raw deflate, which some servers send
+    instead and browsers accept. The two-byte zlib header tells them apart."""
+
+    def __init__(self) -> None:
+        self._head = b""
+        self._inner: zlib._Decompress | None = None
+
+    def decompress(self, data: bytes, max_length: int) -> bytes:
+        if self._inner is None:
+            self._head += data
+            if len(self._head) < 2:
+                return b""
+            data, self._head = self._head, b""
+            cmf, flg = data[0], data[1]
+            wrapped = cmf & 0x0F == 8 and (cmf << 8 | flg) % 31 == 0
+            self._inner = zlib.decompressobj() if wrapped else zlib.decompressobj(-zlib.MAX_WBITS)
+        return self._inner.decompress(data, max_length)
+
+
 def _read_body(resp: httpx.Response, deadline: float) -> bytes:
     """At most MAX_BYTES of decoded body, pulling at most one chunk past the cap. gzip and deflate
     are inflated with a bounded decompressor; any other Content-Encoding is refused."""
@@ -379,7 +410,7 @@ def _read_body(resp: httpx.Response, deadline: float) -> bytes:
     elif encoding in ("gzip", "x-gzip"):
         inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
     elif encoding == "deflate":
-        inflater = zlib.decompressobj()
+        inflater = _Deflate()
     else:
         raise FetchError("the site sent a page in an unsupported encoding")
     stream = resp.stream
@@ -397,6 +428,22 @@ def _read_body(resp: httpx.Response, deadline: float) -> bytes:
         if time.monotonic() > deadline:
             raise FetchError(_TOO_SLOW)
     return bytes(out[:MAX_BYTES])
+
+
+@contextmanager
+def _as_fetch_error() -> Iterator[None]:
+    """Every failure while sending or reading becomes a code-written FetchError; the original
+    exception, whose text may quote a Location header or the body, stays chained for a debugger."""
+    try:
+        yield
+    except FetchError:
+        raise  # already code-written; AddressRefused from the guard's transport among them
+    except httpx.RemoteProtocolError as exc:
+        raise FetchError("the server sent a malformed response") from exc
+    except httpx.TimeoutException as exc:
+        raise FetchError(_TOO_SLOW) from exc
+    except Exception as exc:  # noqa: BLE001 - any transport failure is a failed fetch
+        raise FetchError("the site could not be fetched") from exc
 
 
 class Fetcher:
@@ -417,8 +464,7 @@ class Fetcher:
         self._n = 0
 
     def _send(self, url: str, deadline: float) -> httpx.Response:
-        """One request. Every failure becomes a code-written FetchError; the original exception,
-        whose text may quote a Location header or the body, stays chained for a debugger."""
+        """One request, with the time left of the fetch as each timeout."""
         left = deadline - time.monotonic()
         if left <= 0:
             raise FetchError(_TOO_SLOW)
@@ -426,16 +472,8 @@ class Fetcher:
         request = httpx.Request(
             "GET", url, headers=REQUEST_HEADERS, extensions={"timeout": timeout}
         )
-        try:
+        with _as_fetch_error():
             resp = self.transport.handle_request(request)
-        except FetchError:
-            raise  # AddressRefused from the guard's transport
-        except httpx.RemoteProtocolError as exc:
-            raise FetchError("the server sent a malformed response") from exc
-        except httpx.TimeoutException as exc:
-            raise FetchError(_TOO_SLOW) from exc
-        except Exception as exc:  # noqa: BLE001 - any transport failure is a failed fetch
-            raise FetchError("the site could not be fetched") from exc
         resp.request = request
         return resp
 
@@ -476,15 +514,8 @@ class Fetcher:
             raise FetchError(f"too many redirects (more than {MAX_REDIRECTS})")
         try:
             readable = resp.is_success or self.read_error_pages
-            content = _read_body(resp, deadline) if readable else b""
-        except FetchError:
-            raise
-        except httpx.RemoteProtocolError as exc:
-            raise FetchError("the server sent a malformed response") from exc
-        except httpx.TimeoutException as exc:
-            raise FetchError(_TOO_SLOW) from exc
-        except Exception as exc:  # noqa: BLE001 - any failure while reading is a failed fetch
-            raise FetchError("the site could not be fetched") from exc
+            with _as_fetch_error():
+                content = _read_body(resp, deadline) if readable else b""
         finally:
             resp.close()
         body = _decode(content, _decodable_charset(resp.headers.get("content-type"), content))

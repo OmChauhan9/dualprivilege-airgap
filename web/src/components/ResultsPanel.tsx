@@ -79,6 +79,8 @@ export function ResultsPanel() {
   const [picked, setPicked] = useState<string | null>(null);
   const [showInvalid, setShowInvalid] = useState(false);
   const [state, setState] = useState<ResultsState>({ status: "loading" });
+  // The run whose data `state` holds. `picked` changes first, before that run's data arrives.
+  const [loadedRun, setLoadedRun] = useState<string | null>(null);
 
   useEffect(() => {
     fetchRuns()
@@ -98,7 +100,11 @@ export function ResultsPanel() {
     if (picked === null) return;
     let live = true;
     setState({ status: "loading" });
-    void fetchResults(picked).then((s) => live && setState(s));
+    void fetchResults(picked).then((s) => {
+      if (!live) return;
+      setState(s);
+      setLoadedRun(picked);
+    });
     return () => {
       live = false;
     };
@@ -160,7 +166,7 @@ export function ResultsPanel() {
           data={state.data}
           file={run?.file ?? "results/eval.json"}
           invalid={run?.invalid === true}
-          heldoutRun={run?.id === HELDOUT_RUN}
+          heldoutRun={loadedRun === HELDOUT_RUN}
         />
       )}
     </section>

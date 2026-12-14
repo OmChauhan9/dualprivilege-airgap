@@ -6,7 +6,7 @@ from pydantic import BaseModel, ValidationError
 
 from airgap.core.schemas import SCHEMAS, json_schema_for
 from airgap.core.values import Tainted, untrusted
-from airgap.models.base import ChatModel
+from airgap.models.base import ChatModel, Completion
 from airgap.models.budget import BudgetExceeded
 from airgap.models.jsonutil import extract_json_object
 
@@ -59,6 +59,10 @@ class Reader:
             raise
         except Exception as exc:  # noqa: BLE001 - any model failure fails the run closed
             raise ReaderModelFailed(f"the reader model raised {type(exc).__name__}") from exc
+        if not isinstance(comp, Completion):
+            raise TypeError(
+                f"reader.complete must return airgap.Completion, not {type(comp).__name__}"
+            )
         self.prompt_tokens += comp.prompt_tokens
         self.completion_tokens += comp.completion_tokens
         data = comp.parsed if comp.parsed is not None else extract_json_object(comp.text)

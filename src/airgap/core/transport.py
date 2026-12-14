@@ -14,6 +14,7 @@ Built on the public APIs of httpcore, declared in pyproject at the same major ve
 
 from __future__ import annotations
 
+import contextvars
 import ipaddress
 import socket
 import ssl
@@ -26,7 +27,7 @@ from contextlib import contextmanager
 import httpcore
 import httpx
 
-from airgap.core.fetcher import CURRENT_DEADLINE, AddressRefused
+from airgap.core.fetcher import CURRENT_DEADLINE, AddressRefused, host_key
 from airgap.core.policy import is_public_address
 
 # Every address a host resolves to, for (host, port). Injectable so tests never touch DNS.
@@ -123,7 +124,7 @@ class _PublicOnlyBackend(httpcore.NetworkBackend):
         local_address: str | None = None,
         socket_options: typing.Iterable[httpcore.SOCKET_OPTION] | None = None,
     ) -> httpcore.NetworkStream:
-        name = host.lower().rstrip(".")
+        name = host_key(host)
         found = _resolve_within(
             self._resolve, name, port, _within_deadline(timeout, httpcore.ConnectTimeout)
         )
@@ -210,7 +211,7 @@ class PublicTransport(httpx.BaseTransport):
     def __init__(self, private_hosts: Iterable[str] = (), resolve: Resolver = _system_resolver):
         self._pool = httpcore.ConnectionPool(
             ssl_context=httpx.create_ssl_context(trust_env=False),
-            network_backend=_PublicOnlyBackend(frozenset(private_hosts), resolve),
+            network_backend=_PublicOnlyBackend(frozenset(map(host_key, private_hosts)), resolve),
         )
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
@@ -237,3 +238,91 @@ class PublicTransport(httpx.BaseTransport):
 
     def close(self) -> None:
         self._pool.close()
+
+
+class _Abandoned(Exception):
+    """The work was given up at the fetch deadline and may still be running on its thread."""
+
+
+def _by_deadline[T](work: Callable[[], T]) -> T:
+    """`work` on a worker thread, waited for at most until the fetch deadline. Code the guard
+    does not control cannot be interrupted, so work still running then is abandoned, as a hung
+    name lookup is above. Without a fetch in progress, `work` runs here."""
+    deadline = CURRENT_DEADLINE.get()
+    if deadline is None:
+        return work()
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise httpx.ReadTimeout("the fetch deadline passed")
+    box: list[tuple[bool, object]] = []
+    context = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            box.append((True, context.run(work)))
+        except BaseException as exc:  # noqa: BLE001 - handed back to the caller's thread
+            box.append((False, exc))
+
+    worker = threading.Thread(target=run, daemon=True, name="airgap-fetch")
+    worker.start()
+    worker.join(left)
+    if not box:
+        raise httpx.ReadTimeout("the fetch deadline passed") from _Abandoned()
+    ok, value = box[0]
+    if not ok:
+        assert isinstance(value, BaseException)
+        raise value
+    return typing.cast(T, value)
+
+
+class _BoundedBody(httpx.SyncByteStream):
+    """A developer transport's body, each chunk pulled by the fetch deadline."""
+
+    def __init__(self, stream: httpx.SyncByteStream) -> None:
+        self._stream = stream
+        self._abandoned = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        chunks = iter(self._stream)
+        while True:
+            try:
+                chunk = _by_deadline(lambda: next(chunks, None))
+            except httpx.TimeoutException:
+                self._abandoned = True  # the iterator may still be running: never touch it again
+                raise
+            if chunk is None:
+                return
+            yield chunk
+
+    def close(self) -> None:
+        if not self._abandoned:
+            self._stream.close()
+
+
+class DeadlineBound(httpx.BaseTransport):
+    """A transport the developer passed, held to the fetch deadline.
+
+    The guard's own transport cuts every socket operation to the time left. A developer's
+    transport only receives that time as its timeouts, so here each request and each body chunk
+    runs on a worker thread that is abandoned at the deadline: the fetch fails as too slow on time
+    even when the transport ignores its timeouts. The abandoned call may still finish later. The
+    guard never closes the developer's transport.
+    """
+
+    def __init__(self, inner: httpx.BaseTransport) -> None:
+        self._inner = inner
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        resp = _by_deadline(lambda: self._inner.handle_request(request))
+        stream = resp.stream
+        if not isinstance(stream, httpx.SyncByteStream):
+            return resp
+        return httpx.Response(
+            status_code=resp.status_code,
+            headers=resp.headers,
+            stream=_BoundedBody(stream),
+            extensions=resp.extensions,
+        )
+
+    def close(self) -> None:
+        """The developer owns the transport they passed."""

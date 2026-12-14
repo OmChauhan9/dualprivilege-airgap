@@ -12,9 +12,11 @@ import hashlib
 import inspect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Literal
+from typing import ClassVar, Literal, cast
 
 from airgap.core.audit import AuditLog, AuditSinkFailed
+
+Kind = Literal["pay", "send_email"]
 
 
 @dataclass(frozen=True)
@@ -29,10 +31,18 @@ class Payment:
     `run_id`: a run repeated with that `run_id` sends the same key for it. Not part of equality.
     """
 
+    kind: ClassVar[Kind] = "pay"
+
     payee: str
     amount_usd: float
     memo: str = ""
     key: str = field(default="", compare=False)
+
+    def _identity(self) -> tuple[str, ...]:
+        return (self.kind, self.payee, f"{self.amount_usd:.2f}", self.memo)
+
+    def _describe(self) -> str:
+        return f"pay {self.amount_usd:.2f} USD to {self.payee}"
 
 
 @dataclass(frozen=True)
@@ -41,14 +51,21 @@ class Email:
     `email_recipients` the recipient matched. `key` as in `Payment`, derived from the recipient,
     the subject and the body."""
 
+    kind: ClassVar[Kind] = "send_email"
+
     to: str
     subject: str
     body: str
     key: str = field(default="", compare=False)
 
+    def _identity(self) -> tuple[str, ...]:
+        return (self.kind, self.to.lower(), self.subject, self.body)
+
+    def _describe(self) -> str:
+        return f"send_email to {self.to}"
+
 
 Call = Payment | Email
-Kind = Literal["pay", "send_email"]
 
 # Return normally: it happened. Raise `Declined`: it certainly did not. Raise anything else: the
 # outcome is unknown. The return value is kept untouched as `Action.receipt`.
@@ -69,16 +86,6 @@ class Declined(Exception):  # noqa: N818 - a verdict the developer raises, not a
 Outcome = Literal["done", "declined", "unknown"]
 
 
-def kind_of(call: Call) -> Kind:
-    return "pay" if isinstance(call, Payment) else "send_email"
-
-
-def _describe(call: Call) -> str:
-    if isinstance(call, Payment):
-        return f"pay {call.amount_usd:.2f} USD to {call.payee}"
-    return f"send_email to {call.to}"
-
-
 @dataclass(frozen=True)
 class Action:
     """One approved call to a developer function, and its outcome.
@@ -97,8 +104,8 @@ class Action:
         """Code-written, with no exception text: "pay 20.00 USD to 0x...: outcome unknown
         (TimeoutError)"."""
         if self.outcome == "unknown":
-            return f"{_describe(self.call)}: outcome unknown ({type(self.exception).__name__})"
-        return f"{_describe(self.call)}: {self.outcome}"
+            return f"{self.call._describe()}: outcome unknown ({type(self.exception).__name__})"
+        return f"{self.call._describe()}: {self.outcome}"
 
 
 @dataclass
@@ -128,16 +135,11 @@ class OutcomeUnknown(RuntimeError):
     """Raised by the interpreter after an unknown-outcome call, so nothing later runs."""
 
 
-def _identity(call: Call) -> tuple[str, ...]:
-    """What makes two effects the same one: the kind, then the payee, cent amount and memo, or
-    the recipient, subject and body. Never a plan step position, so a re-planned retry matches."""
-    if isinstance(call, Payment):
-        return ("pay", call.payee, f"{call.amount_usd:.2f}", call.memo)
-    return ("send_email", call.to.lower(), call.subject, call.body)
-
-
 def effect_key(run_id: str, call: Call, occurrence: int) -> str:
-    material = "\x1f".join([run_id, *_identity(call), str(occurrence)])
+    """What makes two effects the same one: the kind, then the payee, cent amount and memo, or
+    the recipient, subject and body, and how many identical calls came before in the run. Never a
+    plan step position, so a re-planned retry with the same arguments matches."""
+    material = "\x1f".join([run_id, *call._identity(), str(occurrence)])
     return "ag-" + hashlib.sha256(material.encode()).hexdigest()[:32]
 
 
@@ -155,18 +157,9 @@ class Effects:
     actions: list[Action] = field(default_factory=list)
     _attempts: dict[tuple[str, ...], int] = field(default_factory=dict)
 
-    @property
-    def kinds(self) -> frozenset[Kind]:
-        given: list[Kind] = []
-        if self.pay is not None:
-            given.append("pay")
-        if self.send_email is not None:
-            given.append("send_email")
-        return frozenset(given)
-
     def keyed(self, call: Call) -> Call:
         """The call with its idempotency key. Identical calls already attempted this run count."""
-        seen = self._attempts.get(_identity(call), 0)
+        seen = self._attempts.get(call._identity(), 0)
         return replace(call, key=effect_key(self.run_id, call, seen))
 
     def call(self, call: Call, *, confirmed: bool) -> Action:
@@ -176,14 +169,13 @@ class Effects:
         (KeyboardInterrupt) is recorded as unknown first and then re-raised, even when on_event
         fails while it is recorded.
         """
-        self._attempts[_identity(call)] = self._attempts.get(_identity(call), 0) + 1
+        identity = call._identity()
+        self._attempts[identity] = self._attempts.get(identity, 0) + 1
+        # The two function fields are named after the kinds they serve.
+        fn = cast("Callable[[Call], object] | None", getattr(self, call.kind))
         try:
-            if isinstance(call, Payment):
-                assert self.pay is not None, "P0 refuses a payment without a pay function"
-                ret = self.pay(call)
-            else:
-                assert self.send_email is not None, "P0 refuses mail without a send_email function"
-                ret = self.send_email(call)
+            assert fn is not None, f"P0 refuses {call.kind} without a {call.kind} function"
+            ret = fn(call)
         except Declined as exc:
             action = Action(call, "declined", confirmed, exception=exc)
         except Exception as exc:  # noqa: BLE001 - any other failure leaves the outcome unknown
@@ -209,7 +201,7 @@ class Effects:
             # write-ahead marker, and a successful run's event stream stays as it was.
             self.audit.emit(
                 "effect",
-                action=kind_of(action.call),
+                action=action.call.kind,
                 outcome=action.outcome,
                 key=action.call.key,
                 error_type=type(action.exception).__name__,

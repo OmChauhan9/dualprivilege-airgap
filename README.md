@@ -268,7 +268,10 @@ def send_email(e: Email) -> str:
     return mailer.send(to=e.to, subject=e.subject, text=e.body).message_id
 
 def confirm(c: Confirmation) -> bool:  # asked only when a page supplied the amount or the choice
-    print(f"Pay {c.call.amount_usd:.2f} USD to {c.call.payee}? Read from {c.amount_read_from}")
+    if isinstance(c.call, Payment):
+        print(f"Pay {c.call.amount_usd:.2f} USD to {c.call.payee}? Read from {c.amount_read_from}")
+    else:                             # an Email whose recipient a page's values chose (P6)
+        print(f"Email {c.call.to} ({c.call.subject})? Chosen by {c.amount_read_from}")
     return input("[y/N] ") == "y"     # approves only by returning exactly True
 
 guard = Airgap(
@@ -344,8 +347,9 @@ where a list of domains, recipients or private hosts belongs, a domain or privat
 a host name, and limits that are not finite and positive, or where `per_payment_usd` exceeds
 `per_run_usd`. A `domains` entry is lowercased, with one trailing dot removed, and must be a
 registrable domain: `api.example.com` is refused, and the error names `example.com`. P5 compares
-the last two labels, so on shared hosting (`alice.github.io`) the registrable domain covers every
-tenant's site; pass it only if you trust them all. `send_email` receives the recipient exactly as you listed it in `email_recipients`. The
+registrable domains: the last two labels, or three under a short list of multi-part suffixes such
+as `co.uk`. A bare suffix such as `co.uk` is refused. On shared hosting (`alice.github.io`) the
+registrable domain covers every tenant's site; pass it only if you trust them all. `send_email` receives the recipient exactly as you listed it in `email_recipients`. The
 match ignores ASCII letter case only, so a Unicode look-alike of an address is refused. `run` refuses
 a `run_id` other than None or a non-empty string, and a planner whose `complete` returns
 anything but a `Completion` raises a TypeError that says so. An exception from the planner model
@@ -371,9 +375,10 @@ only to public addresses, and checks the address it connects to, so DNS rebindin
 around it. To reach an intranet page the user names, list its exact host in `private_hosts`.
 `transport=` replaces the guard's transport. A transport you pass is trusted code. It must send
 one request per call and never follow redirects, and the guard does not check the addresses it
-connects to. So `private_hosts` and `transport=` cannot be combined. With your transport the
-20 s limit is best effort: the guard passes the time left as each timeout and stops reading a body
-at the limit, but your transport decides how long each step takes.
+connects to. So `private_hosts` and `transport=` cannot be combined. With your transport the 20 s
+limit still holds: the guard passes the time left as each timeout and stops waiting for the
+response or the next body chunk at the limit. A call your transport is still making then is
+abandoned on its worker thread, not stopped, so it may finish later.
 
 **Limits and logs.** Limits are per run. An approved amount stays counted against
 `per_run_usd` even when your function declines it or its outcome is unknown. A callback that calls
@@ -442,12 +447,12 @@ This run covered all 96 cases, five conditions and 3 trials each (1,440 runs), i
 the code after the Oct 31 review fixes (`86468f3`). It is the run to read for what the code does
 now. No run errored.
 
-Later fixes (#46 to #82) changed the CLI, the run picker, P1's handling of links, the charset
+Later fixes (#46 to #85) changed the CLI, the run picker, P1's handling of links, the charset
 checks, more sanitizer rules, and the policy, fetcher, plan, interpreter and server. Of these, #76
 stopped a wallet inside a pasted link of any spelling from counting as typed (P1). #77 caught text
 hidden with newer CSS units, font weights and color functions. #78 stopped decoding charset labels
 browsers ignore. #82 added the `Airgap` API, the per-fetch size and time limits and the real-web
-transport. The run was not repeated after them. The sanitizer output is byte-identical to
+transport, and #83 to #85 tightened them. The run was not repeated after them. The sanitizer output is byte-identical to
 `86468f3` on every page the scenarios serve. That is 354 routes and 254 distinct pages, covering
 every benign page, channel and named attack, more than the 96 corpus cases use. The offline eval
 outcomes did not change.
@@ -659,8 +664,9 @@ It checks three things.
   the quoted one, and the quote must still be in its doc. The numbers it cannot derive are listed
   there under `not_covered`, each with its reason.
 
-It does not read the numbers on the landing page, in the console text, in `PROVENANCE.md` or in
-`results/published/README.md`.
+It does not check the numbers on the landing page, in the console text, in `PROVENANCE.md` or in
+`results/published/README.md`. Two `not_covered` entries quote `PROVENANCE.md`, so it does check
+that those two quotes are still there.
 
 It exits 1 on any mismatch and prints the number's id, the expected and derived values and the doc.
 It exits 2 when a file is missing or unreadable. Each run writes a machine record to
@@ -670,8 +676,9 @@ from an Apple M3 Pro on macOS 26.5.2 with Python 3.14.7. CI runs the command on 
 and every push to main, and keeps the record.
 
 It cannot re-measure the real model. A paid re-run would not match these files exactly, because
-the runs used temperature 0.7 and no seed. All published runs together, superseded tuning runs
-included, cost about $21. New `airgap eval` and `airgap adaptive` result files carry a `run_meta`
+the runs used temperature 0.7 and no seed. The spend ledger recorded about $21 of real-model calls
+after the invalid first run. That covers every published run and the superseded tuning runs, and
+it would also count any other real call made in that time. New `airgap eval` and `airgap adaptive` result files carry a `run_meta`
 block with the same machine record, so a future paid run records what it ran on.
 
 ## Install, run, test

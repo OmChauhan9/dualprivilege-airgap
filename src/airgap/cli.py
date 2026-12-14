@@ -292,8 +292,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.set_defaults(func=run_adaptive_cmd)
     r = sub.add_parser(
         "reproduce",
-        help="re-check offline, with no model calls, the offline runs, the real-model data and "
-        "the numbers quoted in README, THREAT_MODEL.md and docs/",
+        help="re-check offline, with no model calls, the offline runs, the real-model data, "
+        "the numbers quoted in README, THREAT_MODEL.md and docs/, and that the quotes listed as "
+        "not covered (some in PROVENANCE.md) are still there",
     )
     r.add_argument(
         "--out", default=None, help="machine record (default: results/repro/<date>-<sha>.json)"
