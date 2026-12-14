@@ -714,29 +714,46 @@ def test_N8_a_developer_body_close_that_hangs_is_abandoned_at_the_deadline(monke
         release.set()
 
 
+class _Closes(httpx.SyncByteStream):
+    """A body that records its close; it ends with a ReadTimeout when `fail` is set."""
+
+    def __init__(self, gate: threading.Event | None = None, fail: bool = False) -> None:
+        self.gate, self.fail, self.closed = gate, fail, threading.Event()
+
+    def __iter__(self) -> Iterator[bytes]:
+        if self.gate is not None:
+            self.gate.wait(5)
+        if self.fail:
+            raise httpx.ReadTimeout("the transport's own read timeout")
+        yield PAGE.encode()
+
+    def close(self) -> None:
+        self.closed.set()
+
+
 def test_N8_a_response_that_arrives_after_the_deadline_is_closed(monkeypatch):
     monkeypatch.setattr(fetcher_module, "FETCH_DEADLINE_S", 0.3)
-    done = threading.Event()
-
-    class Late(httpx.SyncByteStream):
-        closed = False
-
-        def __iter__(self) -> Iterator[bytes]:
-            yield PAGE.encode()
-
-        def close(self) -> None:
-            self.closed = True
-            done.set()
-
-    body = Late()
+    release, body = threading.Event(), _Closes()
 
     def slow(req: httpx.Request) -> httpx.Response:
-        time.sleep(0.6)
+        release.wait(5)
         return httpx.Response(200, stream=body)
 
     res = run("https://shop.test/a", httpx.MockTransport(slow))
+    release.set()
     assert res.error is not None and "too long" in everything(res)
-    assert done.wait(3) and body.closed
+    assert body.closed.wait(3)
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["late chunk", "late error"])
+def test_N8_a_body_pull_that_ends_after_the_deadline_closes_the_body(monkeypatch, fail):
+    monkeypatch.setattr(fetcher_module, "FETCH_DEADLINE_S", 0.3)
+    release = threading.Event()
+    body = _Closes(gate=release, fail=fail)
+    res = run("https://shop.test/a", serve(200, body))
+    release.set()
+    assert res.error is not None and "too long" in everything(res)
+    assert body.closed.wait(3)
 
 
 def test_a_reader_that_returns_the_wrong_type_gets_a_clear_error():

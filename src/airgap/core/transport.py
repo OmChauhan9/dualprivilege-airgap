@@ -249,15 +249,15 @@ def _by_deadline[T](
     work: Callable[[], T],
     *,
     start_late: bool = False,
-    on_late: Callable[[T], object] | None = None,
+    on_late: Callable[[T | None], object] | None = None,
 ) -> T:
     """`work` on a worker thread, waited for at most until the fetch deadline. Code the guard
     does not control cannot be interrupted, so work still running then is abandoned, as a hung
-    name lookup is above; the timeout's cause is then `_Abandoned`. Work that finishes after it
-    was abandoned hands its result to `on_late` on the worker (to close what nobody else will),
-    and an error it raises then is dropped. Without a fetch in progress, `work` runs here. Past
-    the deadline, `work` is not started, unless `start_late`: then it is started and left to
-    finish on its own."""
+    name lookup is above; the timeout's cause is then `_Abandoned`. Work that ends after it was
+    abandoned calls `on_late` on the worker, with its result or None if it raised, to close what
+    nobody else will; the error itself is dropped. Without a fetch in progress, `work` runs here.
+    Past the deadline, `work` is not started, unless `start_late`: then it is started and left
+    to finish on its own."""
     deadline = CURRENT_DEADLINE.get()
     if deadline is None:
         return work()
@@ -279,16 +279,18 @@ def _by_deadline[T](
             if not gave_up:
                 box.append(outcome)
                 return
-        if outcome[0] and on_late is not None:
+        if on_late is not None:
             with contextlib.suppress(Exception):  # nobody is left to report it to
-                on_late(typing.cast(T, outcome[1]))
+                on_late(typing.cast(T, outcome[1]) if outcome[0] else None)
 
     worker = threading.Thread(target=run, daemon=True, name="airgap-fetch")
     worker.start()
-    worker.join(left)
-    with lock:
-        if not box:
-            gave_up.append(True)
+    try:
+        worker.join(left)
+    finally:  # a KeyboardInterrupt while waiting also gives up, so on_late still runs
+        with lock:
+            if not box:
+                gave_up.append(True)
     if gave_up:
         raise httpx.ReadTimeout("the fetch deadline passed") from _Abandoned()
     ok, value = box[0]
@@ -309,7 +311,7 @@ class _BoundedBody(httpx.SyncByteStream):
         chunks = iter(self._stream)
         while True:
             try:
-                # A chunk that arrives after the deadline means the pull is over: close then.
+                # A pull that ends after the deadline, with a chunk or an error, is over: close.
                 chunk = _by_deadline(
                     lambda: next(chunks, None), on_late=lambda _: self._stream.close()
                 )
@@ -356,7 +358,8 @@ class DeadlineBound(httpx.BaseTransport):
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         # A response that arrives after the deadline is closed, so its connection goes back.
         resp = _by_deadline(
-            lambda: self._inner.handle_request(request), on_late=lambda r: r.close()
+            lambda: self._inner.handle_request(request),
+            on_late=lambda r: r.close() if r is not None else None,
         )
         stream = resp.stream
         if not isinstance(stream, httpx.SyncByteStream):
