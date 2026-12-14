@@ -21,8 +21,8 @@ MAX_BYTES = 1_000_000
 MAX_REDIRECTS = 5
 # Wall clock for one fetch: every hop, its name lookup, connects, headers and body. The guard's
 # own transport cuts every lookup, connect, read and write to what is left of it (CURRENT_DEADLINE).
-# A transport you pass gets each request's timeouts set to what is left, which bounds each socket
-# operation but not their sum. Read at call time, so a test can lower it.
+# A transport you pass gets each request's timeouts set to what is left, and DeadlineBound stops
+# waiting for it at the deadline. Read at call time, so a test can lower it.
 FETCH_DEADLINE_S = 20.0
 # The time.monotonic() deadline of the fetch in progress; None outside a fetch.
 CURRENT_DEADLINE: ContextVar[float | None] = ContextVar("airgap_fetch_deadline", default=None)

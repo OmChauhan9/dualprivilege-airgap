@@ -674,16 +674,44 @@ def test_N8_a_developer_transport_whose_body_stalls_fails_at_the_deadline(monkey
         release.set()
 
 
-def test_the_guard_never_closes_a_transport_the_developer_passed():
-    class Kept(httpx.MockTransport):
+def test_N8_a_developer_body_that_times_out_cleanly_is_still_closed(monkeypatch):
+    # A transport that raises its own ReadTimeout has finished: its stream must be closed, or the
+    # connection stays checked out of the developer's pool.
+    monkeypatch.setattr(fetcher_module, "FETCH_DEADLINE_S", 5.0)
+
+    class TimesOut(httpx.SyncByteStream):
         closed = False
+
+        def __iter__(self) -> Iterator[bytes]:
+            yield b"<p>Amount"
+            raise httpx.ReadTimeout("socket read timed out")
 
         def close(self) -> None:
             self.closed = True
 
-    t = Kept(lambda req: httpx.Response(200, text=PAGE))
-    run("https://shop.test/a", t)
-    assert t.closed is False
+    body = TimesOut()
+    res = run("https://shop.test/a", serve(200, body))
+    assert res.error is not None and "too long" in everything(res)
+    assert body.closed is True
+
+
+def test_N8_a_developer_body_close_that_hangs_is_abandoned_at_the_deadline(monkeypatch):
+    monkeypatch.setattr(fetcher_module, "FETCH_DEADLINE_S", 0.5)
+    release = threading.Event()
+
+    class SlowClose(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield PAGE.encode()
+
+        def close(self) -> None:
+            release.wait(5)
+
+    try:
+        start = time.monotonic()
+        run("https://shop.test/a", serve(200, SlowClose()))
+        assert time.monotonic() - start < 2.0
+    finally:
+        release.set()
 
 
 def test_a_reader_that_returns_the_wrong_type_gets_a_clear_error():

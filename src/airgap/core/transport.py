@@ -14,6 +14,7 @@ Built on the public APIs of httpcore, declared in pyproject at the same major ve
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import ipaddress
 import socket
@@ -244,16 +245,19 @@ class _Abandoned(Exception):
     """The work was given up at the fetch deadline and may still be running on its thread."""
 
 
-def _by_deadline[T](work: Callable[[], T]) -> T:
+def _by_deadline[T](work: Callable[[], T], *, start_late: bool = False) -> T:
     """`work` on a worker thread, waited for at most until the fetch deadline. Code the guard
     does not control cannot be interrupted, so work still running then is abandoned, as a hung
-    name lookup is above. Without a fetch in progress, `work` runs here."""
+    name lookup is above; the timeout's cause is then `_Abandoned`. Without a fetch in progress,
+    `work` runs here. Past the deadline, `work` is not started, unless `start_late`: then it is
+    started and left to finish on its own."""
     deadline = CURRENT_DEADLINE.get()
     if deadline is None:
         return work()
     left = deadline - time.monotonic()
-    if left <= 0:
+    if left <= 0 and not start_late:
         raise httpx.ReadTimeout("the fetch deadline passed")
+    left = max(left, 0.0)
     box: list[tuple[bool, object]] = []
     context = contextvars.copy_context()
 
@@ -287,26 +291,35 @@ class _BoundedBody(httpx.SyncByteStream):
         while True:
             try:
                 chunk = _by_deadline(lambda: next(chunks, None))
-            except httpx.TimeoutException:
-                self._abandoned = True  # the iterator may still be running: never touch it again
+            except Exception as exc:
+                # Only a chunk still being pulled on its worker makes the stream unsafe to touch.
+                self._abandoned = isinstance(exc.__cause__, _Abandoned)
+                raise
+            except BaseException:
+                self._abandoned = True  # interrupted while the worker may still be running
                 raise
             if chunk is None:
                 return
             yield chunk
 
     def close(self) -> None:
-        if not self._abandoned:
-            self._stream.close()
+        """Bounded like a chunk: a close that is still running at the deadline is left to finish
+        on its worker. A stream abandoned mid-chunk is never touched again."""
+        if self._abandoned:
+            return
+        with contextlib.suppress(httpx.TimeoutException):
+            _by_deadline(self._stream.close, start_late=True)
 
 
 class DeadlineBound(httpx.BaseTransport):
     """A transport the developer passed, held to the fetch deadline.
 
     The guard's own transport cuts every socket operation to the time left. A developer's
-    transport only receives that time as its timeouts, so here each request and each body chunk
-    runs on a worker thread that is abandoned at the deadline: the fetch fails as too slow on time
-    even when the transport ignores its timeouts. The abandoned call may still finish later. The
-    guard never closes the developer's transport.
+    transport only receives that time as its timeouts, so here each request, body chunk and body
+    close runs on a worker thread that is abandoned at the deadline: the fetch fails as too slow
+    on time even when the transport ignores its timeouts. So the transport must work from any
+    thread, a ContextVar it sets is not seen by the caller, and an abandoned call may still be
+    running when the next fetch calls it. The guard never closes the developer's transport.
     """
 
     def __init__(self, inner: httpx.BaseTransport) -> None:

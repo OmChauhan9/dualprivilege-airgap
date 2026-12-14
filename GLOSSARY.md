@@ -10,7 +10,7 @@ The words this project uses, and what they mean here. Code, docs and issues shou
 | **Sanitizer** | Plain code that strips hidden channels (CSS-hidden text, comments, metadata, zero-width characters). Reduces attack surface; not a guarantee. |
 | **Reader** | The quarantined model. No tools, no network, schema-constrained output. It turns sanitized text into a typed object. |
 | **Guard** | An `Airgap` instance: the developer's planner, reader, functions and grant (allowlists and limits) behind one `run(request)` call. |
-| **Planner** | The privileged model, passed as `Airgap(planner=...)`. It sees only the user's text and the developer's settings (payee aliases, email allowlist, per-payment limit, reader schemas), never page content, and emits a **plan**. The code and the architecture docs call it the **orchestrator** (`core/orchestrator.py`); the two words mean the same model. |
+| **Planner** | The privileged model, passed as `Airgap(planner=...)`. It sees only the user's text, the developer's settings (payee aliases, email allowlist, per-payment limit) and the built-in reader schemas, never page content, and emits a **plan**. The code and the architecture docs call it the **orchestrator** (`core/orchestrator.py`); the two words mean the same model. |
 | **Plan** | A JSON program in the plan DSL. Code executes it; the model never calls tools directly. |
 | **Interpreter** | Plain code that runs a plan and routes every action through the policy engine. |
 | **Policy engine** | Plain code, the security boundary. Rules P0 to P7 plus Rule of Two state. P0: an action runs only if the developer gave the guard a function for it. |

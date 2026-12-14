@@ -106,8 +106,10 @@ class Airgap:
                           follow redirects itself, and the guard does not check the addresses it
                           connects to. The guard never closes it. Each request it gets carries
                           timeouts of what is left of the fetch's 20 s limit, and the guard stops
-                          waiting for a request or a body chunk at that limit, so a fetch never
-                          takes longer; a call still running then is abandoned, not stopped.
+                          waiting for a request, a body chunk or a body close at that limit; a
+                          call still running then is abandoned, not stopped. So it runs on a
+                          worker thread: it must work from any thread, and it may be called again
+                          while an abandoned call is still running.
                           Tests pass `httpx.MockTransport`. There is no client parameter: the
                           guard builds every request, so no hook, header, cookie or credential
                           of yours reaches a page.
@@ -352,9 +354,14 @@ def _vet_grant(
         problems += [
             f"{name}: {h!r} is not a host name"
             for h in sorted(hosts, key=repr)
-            if not (isinstance(h, str) and h and is_hostname(h))
+            # one trailing dot was already removed, so another one means the name had two
+            if not (isinstance(h, str) and h and is_hostname(h) and not h.endswith("."))
         ]
-    names = [h for h in sorted(domains, key=repr) if isinstance(h, str) and h and is_hostname(h)]
+    names = [
+        h
+        for h in sorted(domains, key=repr)
+        if isinstance(h, str) and h and is_hostname(h) and not h.endswith(".")
+    ]
     problems += [
         f"domains: {h!r} is a public suffix, under which no one site is registered; pass the "
         f"site's own domain, such as 'example.{h}'"

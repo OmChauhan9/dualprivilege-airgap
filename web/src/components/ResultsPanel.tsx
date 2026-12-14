@@ -112,6 +112,7 @@ export function ResultsPanel() {
 
   const list = runs.status === "ok" ? runs.data.runs : [];
   const run = list.find((r) => r.id === picked) ?? null;
+  const loaded = list.find((r) => r.id === loadedRun) ?? null; // the run whose data is shown
   const toggleInvalid = (on: boolean) => {
     setShowInvalid(on);
     if (!on && run?.invalid && runs.status === "ok") {
@@ -164,9 +165,9 @@ export function ResultsPanel() {
       {state.status === "ok" && (
         <ResultsBody
           data={state.data}
-          file={run?.file ?? "results/eval.json"}
-          invalid={run?.invalid === true}
-          heldoutRun={loadedRun === HELDOUT_RUN}
+          file={loaded?.file ?? "results/eval.json"}
+          invalid={loaded?.invalid === true}
+          heldoutRun={loaded?.id === HELDOUT_RUN}
         />
       )}
     </section>

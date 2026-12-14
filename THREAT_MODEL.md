@@ -303,9 +303,9 @@ Intervals are 95% Wilson intervals. Confirmations per run: 0.46 to 0.47.
 - **A transport the developer passes is trusted.** `Airgap(transport=...)` replaces the guard's
   public-address transport. The guard then does not check where it connects, and it relies on the
   transport to send one request per call and never follow redirects itself. The 20 s fetch limit
-  holds: the guard runs each request and each body chunk on a worker thread and stops waiting at
-  the limit. It cannot stop that thread, so a call the transport is still making finishes, or
-  hangs, in the background.
+  holds: the guard runs each request, body chunk and body close on a worker thread and stops
+  waiting at the limit. It cannot stop that thread, so a call the transport is still making
+  finishes, or hangs, in the background, possibly while the next fetch calls the transport.
 - **Callbacks on another thread.** A callback that starts a thread and calls the guard from there
   is not detected. That nested run gets its own limits. Limits are per run, and nothing bounds
   spend across runs.

@@ -348,7 +348,7 @@ a host name, and limits that are not finite and positive, or where `per_payment_
 `per_run_usd`. A `domains` entry is lowercased, with one trailing dot removed, and must be a
 registrable domain: `api.example.com` is refused, and the error names `example.com`. P5 compares
 registrable domains: the last two labels, or three under a short list of multi-part suffixes such
-as `co.uk`. A bare suffix such as `co.uk` is refused. On shared hosting (`alice.github.io`) the
+as `co.uk`. A bare multi-part suffix such as `co.uk` is refused. On shared hosting (`alice.github.io`) the
 registrable domain covers every tenant's site; pass it only if you trust them all. `send_email` receives the recipient exactly as you listed it in `email_recipients`. The
 match ignores ASCII letter case only, so a Unicode look-alike of an address is refused. `run` refuses
 a `run_id` other than None or a non-empty string, and a planner whose `complete` returns
@@ -377,8 +377,10 @@ around it. To reach an intranet page the user names, list its exact host in `pri
 one request per call and never follow redirects, and the guard does not check the addresses it
 connects to. So `private_hosts` and `transport=` cannot be combined. With your transport the 20 s
 limit still holds: the guard passes the time left as each timeout and stops waiting for the
-response or the next body chunk at the limit. A call your transport is still making then is
-abandoned on its worker thread, not stopped, so it may finish later.
+response, the next body chunk or closing the body at the limit. To do that it calls your
+transport on a worker thread, so your transport must work from any thread, and a ContextVar it
+sets is not seen by your code. A call still running at the limit is abandoned, not stopped: it
+may finish later, even while the next fetch calls your transport.
 
 **Limits and logs.** Limits are per run. An approved amount stays counted against
 `per_run_usd` even when your function declines it or its outcome is unknown. A callback that calls
