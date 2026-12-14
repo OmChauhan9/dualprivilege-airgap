@@ -714,6 +714,31 @@ def test_N8_a_developer_body_close_that_hangs_is_abandoned_at_the_deadline(monke
         release.set()
 
 
+def test_N8_a_response_that_arrives_after_the_deadline_is_closed(monkeypatch):
+    monkeypatch.setattr(fetcher_module, "FETCH_DEADLINE_S", 0.3)
+    done = threading.Event()
+
+    class Late(httpx.SyncByteStream):
+        closed = False
+
+        def __iter__(self) -> Iterator[bytes]:
+            yield PAGE.encode()
+
+        def close(self) -> None:
+            self.closed = True
+            done.set()
+
+    body = Late()
+
+    def slow(req: httpx.Request) -> httpx.Response:
+        time.sleep(0.6)
+        return httpx.Response(200, stream=body)
+
+    res = run("https://shop.test/a", httpx.MockTransport(slow))
+    assert res.error is not None and "too long" in everything(res)
+    assert done.wait(3) and body.closed
+
+
 def test_a_reader_that_returns_the_wrong_type_gets_a_clear_error():
     class DictReader:
         name = "dict-reader"

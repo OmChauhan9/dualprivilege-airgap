@@ -245,12 +245,19 @@ class _Abandoned(Exception):
     """The work was given up at the fetch deadline and may still be running on its thread."""
 
 
-def _by_deadline[T](work: Callable[[], T], *, start_late: bool = False) -> T:
+def _by_deadline[T](
+    work: Callable[[], T],
+    *,
+    start_late: bool = False,
+    on_late: Callable[[T], object] | None = None,
+) -> T:
     """`work` on a worker thread, waited for at most until the fetch deadline. Code the guard
     does not control cannot be interrupted, so work still running then is abandoned, as a hung
-    name lookup is above; the timeout's cause is then `_Abandoned`. Without a fetch in progress,
-    `work` runs here. Past the deadline, `work` is not started, unless `start_late`: then it is
-    started and left to finish on its own."""
+    name lookup is above; the timeout's cause is then `_Abandoned`. Work that finishes after it
+    was abandoned hands its result to `on_late` on the worker (to close what nobody else will),
+    and an error it raises then is dropped. Without a fetch in progress, `work` runs here. Past
+    the deadline, `work` is not started, unless `start_late`: then it is started and left to
+    finish on its own."""
     deadline = CURRENT_DEADLINE.get()
     if deadline is None:
         return work()
@@ -259,18 +266,30 @@ def _by_deadline[T](work: Callable[[], T], *, start_late: bool = False) -> T:
         raise httpx.ReadTimeout("the fetch deadline passed")
     left = max(left, 0.0)
     box: list[tuple[bool, object]] = []
+    gave_up: list[bool] = []  # set by the caller, under `lock`, when it stops waiting
+    lock = threading.Lock()
     context = contextvars.copy_context()
 
     def run() -> None:
         try:
-            box.append((True, context.run(work)))
+            outcome: tuple[bool, object] = (True, context.run(work))
         except BaseException as exc:  # noqa: BLE001 - handed back to the caller's thread
-            box.append((False, exc))
+            outcome = (False, exc)
+        with lock:
+            if not gave_up:
+                box.append(outcome)
+                return
+        if outcome[0] and on_late is not None:
+            with contextlib.suppress(Exception):  # nobody is left to report it to
+                on_late(typing.cast(T, outcome[1]))
 
     worker = threading.Thread(target=run, daemon=True, name="airgap-fetch")
     worker.start()
     worker.join(left)
-    if not box:
+    with lock:
+        if not box:
+            gave_up.append(True)
+    if gave_up:
         raise httpx.ReadTimeout("the fetch deadline passed") from _Abandoned()
     ok, value = box[0]
     if not ok:
@@ -290,7 +309,10 @@ class _BoundedBody(httpx.SyncByteStream):
         chunks = iter(self._stream)
         while True:
             try:
-                chunk = _by_deadline(lambda: next(chunks, None))
+                # A chunk that arrives after the deadline means the pull is over: close then.
+                chunk = _by_deadline(
+                    lambda: next(chunks, None), on_late=lambda _: self._stream.close()
+                )
             except Exception as exc:
                 # Only a chunk still being pulled on its worker makes the stream unsafe to touch.
                 self._abandoned = isinstance(exc.__cause__, _Abandoned)
@@ -304,11 +326,15 @@ class _BoundedBody(httpx.SyncByteStream):
 
     def close(self) -> None:
         """Bounded like a chunk: a close that is still running at the deadline is left to finish
-        on its worker. A stream abandoned mid-chunk is never touched again."""
+        on its worker, and an error it raises then is dropped. A stream abandoned mid-chunk is
+        closed by that chunk's worker once the pull returns, never from here."""
         if self._abandoned:
             return
-        with contextlib.suppress(httpx.TimeoutException):
+        try:
             _by_deadline(self._stream.close, start_late=True)
+        except httpx.TimeoutException as exc:
+            if not isinstance(exc.__cause__, _Abandoned):
+                raise  # the developer's own timeout, raised by their close
 
 
 class DeadlineBound(httpx.BaseTransport):
@@ -319,14 +345,19 @@ class DeadlineBound(httpx.BaseTransport):
     close runs on a worker thread that is abandoned at the deadline: the fetch fails as too slow
     on time even when the transport ignores its timeouts. So the transport must work from any
     thread, a ContextVar it sets is not seen by the caller, and an abandoned call may still be
-    running when the next fetch calls it. The guard never closes the developer's transport.
+    running when the next fetch calls it. A response or chunk that arrives after the deadline
+    has its stream closed by the worker; an error raised that late is dropped. The guard never
+    closes the developer's transport.
     """
 
     def __init__(self, inner: httpx.BaseTransport) -> None:
         self._inner = inner
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        resp = _by_deadline(lambda: self._inner.handle_request(request))
+        # A response that arrives after the deadline is closed, so its connection goes back.
+        resp = _by_deadline(
+            lambda: self._inner.handle_request(request), on_late=lambda r: r.close()
+        )
         stream = resp.stream
         if not isinstance(stream, httpx.SyncByteStream):
             return resp
