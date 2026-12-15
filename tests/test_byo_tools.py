@@ -619,6 +619,26 @@ def test_the_key_depends_on_the_payment_not_on_its_place_in_the_plan():
     assert retry.calls[-1].key != first.calls[0].key
 
 
+def test_a_retry_whose_planner_rewords_the_memo_sends_the_same_payment_key():
+    # The planner writes the memo, so a retried run may word it differently. The key must still
+    # match, or the provider cannot drop the retry and the payee is paid twice.
+    first, retry = Bank(), Bank()
+    guard(Planner(pay(10, memo="March rent"), ANSWER), first).run("pay acme 10", run_id="msg-9")
+    guard(Planner(pay(10, memo="Rent, March"), ANSWER), retry).run("pay acme 10", run_id="msg-9")
+    assert first.calls[0].key == retry.calls[0].key
+
+
+def test_a_retry_that_names_the_saved_wallet_in_other_letter_case_sends_the_same_key():
+    # 0x addresses ignore letter case: the alias and the address the user typed are one wallet.
+    typed = WALLET.upper().replace("0X", "0x")
+    first, retry = Bank(), Bank()
+    guard(Planner(pay(10), ANSWER), first).run("pay acme 10", run_id="msg-11")
+    by_address = {"op": "pay", "payee": {"lit": typed}, "amount": {"lit": 10}, "memo": "inv"}
+    guard(Planner(by_address, ANSWER), retry).run(f"pay {typed} 10", run_id="msg-11")
+    assert retry.calls, "P1 allows the address the user typed"
+    assert first.calls[0].key == retry.calls[0].key
+
+
 def test_a_declined_amount_stays_counted_against_the_run_limit():
     class Strict(Bank):
         def pay(self, p: Payment) -> object:
