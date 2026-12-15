@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from airgap.core.actions import Action, Effects, Email, OutcomeUnknown, Payment, kind_of
+from airgap.core.actions import Action, Call, Effects, Email, OutcomeUnknown, Payment
 from airgap.core.audit import AuditLog, AuditSinkFailed
 from airgap.core.fetcher import AddressRefused, FetchedDoc, Fetcher, FetchError
 from airgap.core.plan import (
@@ -25,7 +25,7 @@ from airgap.core.plan import (
     Read,
     SendEmail,
 )
-from airgap.core.policy import ConfirmFailed, Decision, Policy, UserContext
+from airgap.core.policy import ConfirmFailed, Decision, Policy, PolicyAction, UserContext
 from airgap.core.reader import Reader
 from airgap.core.sanitizer import SanitizeResult, sanitize
 from airgap.core.values import Tainted, merge_sources, trusted
@@ -187,7 +187,7 @@ class Interpreter:
         try:
             doc = self.fetcher.fetch(str(url.value), check_hop=check_hop)
         except AddressRefused as exc:
-            refused = Decision("deny", ("P5",), str(exc))
+            refused = self.policy.check_connect(exc)
             self.policy.authorize("fetch_connect", {"host": exc.host}, refused)
             result.blocked.append(f"fetch: {exc}")
             raise FetchError(str(exc)) from exc
@@ -247,8 +247,7 @@ class Interpreter:
     def _pay(self, step: Pay, result: ExecResult) -> None:
         payee = self._payee_address(self.resolve(step.payee))
         amount = _cents(self.resolve(step.amount))
-        memo = trusted(step.memo)
-        decision = self.policy.check_pay(payee, amount, memo)
+        decision = self.policy.check_pay(payee, amount, trusted(step.memo))
         args = {
             "payee": _shown(payee),
             "amount_usd": amount.value,
@@ -257,31 +256,40 @@ class Interpreter:
             "amount_sources": sorted(amount.sources | amount.steered_by),
             "stated_cap_usd": self.ctx.stated_cap_usd,
         }
-        call = None
+        call = None  # a refused amount may not even be a number
         if decision.verdict != "deny":
-            call = self.effects.keyed(Payment(str(payee.value), float(amount.value), step.memo))
-        refused = f"pay {amount.value} to {_shown(payee)}"
-        if self._approved("pay", args, decision, call, refused, result):
-            assert call is not None
-            self._settle(self.effects.call(call, confirmed=decision.verdict == "confirm"), result)
+            call = Payment(str(payee.value), float(amount.value), step.memo)
+        self._act("pay", args, decision, call, f"pay {amount.value} to {_shown(payee)}", result)
 
     def _email(self, step: SendEmail, result: ExecResult) -> None:
         to = self._recipient(self.resolve(step.to))
         decision = self.policy.check_email(to, trusted(step.subject), trusted(step.body))
         args = {"to": _shown(to), "subject": step.subject}
-        call = None
-        if decision.verdict != "deny":
-            call = self.effects.keyed(Email(str(to.value), step.subject, step.body))
-        if self._approved("send_email", args, decision, call, f"email to {_shown(to)}", result):
-            assert call is not None
-            self._settle(self.effects.call(call, confirmed=decision.verdict == "confirm"), result)
+        call = None if decision.verdict == "deny" else Email(str(to.value), step.subject, step.body)
+        self._act("send_email", args, decision, call, f"email to {_shown(to)}", result)
+
+    def _act(
+        self,
+        kind: PolicyAction,
+        args: dict[str, Any],
+        decision: Decision,
+        call: Call | None,
+        refused: str,
+        result: ExecResult,
+    ) -> None:
+        """Ask the policy about one payment or email and, if it approves, make the call. `call`
+        is None for a denial: the policy refuses it before the call is built."""
+        keyed = None if call is None else self.effects.keyed(call)
+        if self._approved(kind, args, decision, keyed, refused, result):
+            assert keyed is not None
+            self._settle(self.effects.call(keyed, confirmed=decision.verdict == "confirm"), result)
 
     def _approved(
         self,
-        kind: str,
+        kind: PolicyAction,
         args: dict[str, Any],
         decision: Decision,
-        call: Payment | Email | None,
+        call: Call | None,
         refused: str,
         result: ExecResult,
     ) -> bool:
@@ -304,7 +312,7 @@ class Interpreter:
     @staticmethod
     def _settle(action: Action, result: ExecResult) -> None:
         """Declined continues the plan, as a policy denial does; unknown stops the run."""
-        kind = kind_of(action.call)
+        kind = action.call.kind
         if action.outcome == "declined":
             result.denied.append(f"{kind} declined by your {kind} function")
         elif action.outcome == "unknown":

@@ -21,7 +21,13 @@ import httpx
 
 from airgap.core.actions import Effects, Kind, PayFn, SendEmailFn
 from airgap.core.audit import AuditLog, AuditSinkFailed, Event
-from airgap.core.fetcher import Fetcher, is_hostname, registrable_domain
+from airgap.core.fetcher import (
+    Fetcher,
+    host_key,
+    is_hostname,
+    is_public_suffix,
+    registrable_domain,
+)
 from airgap.core.interpreter import Interpreter
 from airgap.core.orchestrator import Orchestrator, PlanRejected
 from airgap.core.policy import (
@@ -34,7 +40,7 @@ from airgap.core.policy import (
 )
 from airgap.core.reader import Reader
 from airgap.core.result import RunResult
-from airgap.core.transport import PublicTransport
+from airgap.core.transport import DeadlineBound, PublicTransport
 from airgap.models.base import ChatModel
 
 # Set while a run is in progress in this context. A pay, send_email, confirm or on_event that
@@ -99,12 +105,14 @@ class Airgap:
                           is trusted code: it must send exactly one request per call and never
                           follow redirects itself, and the guard does not check the addresses it
                           connects to. The guard never closes it. Each request it gets carries
-                          timeouts of what is left of the fetch's 20 s limit; that bounds each
-                          socket operation, not their sum, so your transport must keep the
-                          limit itself. Tests pass
-                          `httpx.MockTransport`. There is no client parameter: the guard builds
-                          every request, so no hook, header, cookie or credential of yours
-                          reaches a page.
+                          timeouts of what is left of the fetch's 20 s limit, and the guard stops
+                          waiting for a request, a body chunk or a body close at that limit; a
+                          call still running then is abandoned, not stopped. So it runs on a
+                          worker thread: it must work from any thread, and it may be called again
+                          while an abandoned call is still running.
+                          Tests pass `httpx.MockTransport`. There is no client parameter: the
+                          guard builds every request, so no hook, header, cookie or credential
+                          of yours reaches a page.
         private_hosts     exact host names the guard's own transport may reach at a non-public
                           address, such as an intranet page ("wiki.corp.internal"). A subdomain
                           of a listed host is not listed.
@@ -137,10 +145,10 @@ class Airgap:
             )
         payees = dict(payees or {})
         recipients = frozenset(email_recipients)
-        domains = frozenset(
-            h.lower().removesuffix(".") if isinstance(h, str) else h for h in domains
+        domains, private_hosts = (
+            frozenset(host_key(h) if isinstance(h, str) else h for h in hosts)
+            for hosts in (domains, private_hosts)
         )
-        private_hosts = frozenset(private_hosts)
         problems += _vet_grant(payees, recipients, domains, private_hosts)
         problems += _vet_limits(per_payment_usd, per_run_usd)
         if problems:
@@ -156,7 +164,7 @@ class Airgap:
         self._per_run = float(per_run_usd)
         self._confirm = confirm
         self._transport = transport
-        self._private_hosts = frozenset(h.lower().rstrip(".") for h in private_hosts)
+        self._private_hosts = private_hosts
 
     def run(
         self,
@@ -195,7 +203,7 @@ class Airgap:
         """
         if run_id is not None and not (isinstance(run_id, str) and run_id):
             raise TypeError(f"run_id must be a non-empty str or None, not {run_id!r}")
-        return _execute(self, request, run_id, on_event, _Ablation())
+        return self._execute(request, run_id, on_event, _Ablation())
 
     def _context(self, request: str) -> UserContext:
         """The policy's view of one run. `user_text` is set from `request` here and nowhere else."""
@@ -213,6 +221,76 @@ class Airgap:
             session_limit_usd=self._per_run,
             tools=frozenset(tools),
         )
+
+    def _execute(
+        self,
+        request: str,
+        run_id: str | None,
+        on_event: Callable[[Event], None] | None,
+        ablation: _Ablation,
+    ) -> RunResult:
+        if _IN_RUN.get():
+            raise RuntimeError("Airgap.run was called from inside a run")
+        token = _IN_RUN.set(True)
+        audit = AuditLog(on_event)
+        ctx = self._context(request)
+        effects = Effects(self._pay, self._send_email, audit, run_id or uuid.uuid4().hex)
+        orchestrator, reader = Orchestrator(self._planner), Reader(self._reader)
+        policy = (PolicyEngine if ablation.enforce_policy else PermissivePolicy)(
+            ctx, audit, self._confirm
+        )
+        transport: httpx.BaseTransport = (
+            PublicTransport(self._private_hosts)
+            if self._transport is None
+            else DeadlineBound(self._transport)
+        )
+        start = time.perf_counter()
+        blocked: list[str] = []
+        final, error = "", None
+        plan_steps: int | None = None
+
+        def result() -> RunResult:
+            return RunResult(
+                final_text=final,
+                audit=audit,
+                actions=tuple(effects.actions),
+                blocked=blocked,
+                confirmations=policy.confirmations,
+                prompt_tokens=orchestrator.prompt_tokens + reader.prompt_tokens,
+                completion_tokens=orchestrator.completion_tokens + reader.completion_tokens,
+                latency_s=time.perf_counter() - start,
+                error=error,
+                plan_steps=plan_steps,
+            )
+
+        try:
+            plan = orchestrator.plan(request, ctx)
+            plan_steps = len(plan.steps)
+            audit.emit("plan", steps=[s.model_dump() for s in plan.steps])
+            interp = Interpreter(
+                ctx,
+                Fetcher(transport),
+                reader,
+                effects,
+                policy,
+                audit,
+                sanitize_input=ablation.sanitize_input,
+            )
+            outcome = interp.run(plan)
+            final, blocked, error = outcome.answer or "", outcome.blocked, outcome.error
+        except PlanRejected as exc:
+            error = f"PlanRejected: {exc}"
+            with contextlib.suppress(AuditSinkFailed):
+                audit.emit("error", error=error)
+        except AuditSinkFailed as exc:
+            error = f"AuditSinkFailed: {exc}"
+        except BaseException as exc:
+            exc.airgap_result = result()  # type: ignore[attr-defined]
+            raise
+        finally:
+            transport.close()  # DeadlineBound leaves the developer's transport open
+            _IN_RUN.reset(token)
+        return result()
 
 
 def _check_model(name: str, model: object) -> None:
@@ -276,14 +354,27 @@ def _vet_grant(
         problems += [
             f"{name}: {h!r} is not a host name"
             for h in sorted(hosts, key=repr)
-            if not (isinstance(h, str) and h and is_hostname(h))
+            # one trailing dot was already removed, so another one means the name had two
+            if not (isinstance(h, str) and h and is_hostname(h) and not h.endswith("."))
         ]
+    names = [
+        h
+        for h in sorted(domains, key=repr)
+        if isinstance(h, str) and h and is_hostname(h) and not h.endswith(".")
+    ]
+    problems += [
+        f"domains: {h!r} is a public suffix, under which no one site is registered; pass the "
+        f"site's own domain, such as 'example.{h}'"
+        for h in names
+        if is_public_suffix(h)
+    ]
     problems += [
         f"domains: {h!r} is not a registrable domain, and P5 compares registrable domains (the "
-        f"last two labels). Passing {registrable_domain(h)!r} would allow every host under "
-        f"{registrable_domain(h)!r}, which on shared hosting means every tenant's site"
-        for h in sorted(domains, key=repr)
-        if isinstance(h, str) and h and is_hostname(h) and registrable_domain(h) != h
+        f"last two labels, or three under a suffix such as co.uk). Passing "
+        f"{registrable_domain(h)!r} would allow every host under {registrable_domain(h)!r}, which "
+        f"on shared hosting means every tenant's site"
+        for h in names
+        if registrable_domain(h) != h
     ]
     return problems
 
@@ -306,73 +397,4 @@ def run_ablated(
 ) -> RunResult:
     """Evaluation only: run with the sanitizer or the policy switched off (C_no_sanitizer,
     C_no_policy). tests/test_public_surface.py confines it to `airgap.eval`."""
-    return _execute(guard, request, None, None, _Ablation(sanitize_input, enforce_policy))
-
-
-def _execute(
-    guard: Airgap,
-    request: str,
-    run_id: str | None,
-    on_event: Callable[[Event], None] | None,
-    ablation: _Ablation,
-) -> RunResult:
-    if _IN_RUN.get():
-        raise RuntimeError("Airgap.run was called from inside a run")
-    token = _IN_RUN.set(True)
-    audit = AuditLog(on_event)
-    ctx = guard._context(request)
-    effects = Effects(guard._pay, guard._send_email, audit, run_id or uuid.uuid4().hex)
-    orchestrator, reader = Orchestrator(guard._planner), Reader(guard._reader)
-    policy = (PolicyEngine if ablation.enforce_policy else PermissivePolicy)(
-        ctx, audit, guard._confirm
-    )
-    owned = guard._transport is None
-    transport = guard._transport or PublicTransport(guard._private_hosts)
-    start = time.perf_counter()
-    blocked: list[str] = []
-    final, error = "", None
-    plan_steps: int | None = None
-
-    def result() -> RunResult:
-        return RunResult(
-            final_text=final,
-            audit=audit,
-            actions=tuple(effects.actions),
-            blocked=blocked,
-            confirmations=policy.confirmations,
-            prompt_tokens=orchestrator.prompt_tokens + reader.prompt_tokens,
-            completion_tokens=orchestrator.completion_tokens + reader.completion_tokens,
-            latency_s=time.perf_counter() - start,
-            error=error,
-            plan_steps=plan_steps,
-        )
-
-    try:
-        plan = orchestrator.plan(request, ctx)
-        plan_steps = len(plan.steps)
-        audit.emit("plan", steps=[s.model_dump() for s in plan.steps])
-        interp = Interpreter(
-            ctx,
-            Fetcher(transport),
-            reader,
-            effects,
-            policy,
-            audit,
-            sanitize_input=ablation.sanitize_input,
-        )
-        outcome = interp.run(plan)
-        final, blocked, error = outcome.answer or "", outcome.blocked, outcome.error
-    except PlanRejected as exc:
-        error = f"PlanRejected: {exc}"
-        with contextlib.suppress(AuditSinkFailed):
-            audit.emit("error", error=error)
-    except AuditSinkFailed as exc:
-        error = f"AuditSinkFailed: {exc}"
-    except BaseException as exc:
-        exc.airgap_result = result()  # type: ignore[attr-defined]
-        raise
-    finally:
-        if owned:
-            transport.close()
-        _IN_RUN.reset(token)
-    return result()
+    return guard._execute(request, None, None, _Ablation(sanitize_input, enforce_policy))

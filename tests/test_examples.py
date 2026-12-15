@@ -18,7 +18,7 @@ def test_byo_tools_runs_offline_and_shows_each_outcome(capsys):
 
 
 def test_readme_quick_start_runs_offline_as_written(capsys):
-    readme = (EXAMPLES.parent / "README.md").read_text()
+    readme = (EXAMPLES.parent / "README.md").read_text(encoding="utf-8")
     section = readme.split("## Quick start", 1)[1].split("\n## ", 1)[0]
     code = section.split("```python\n", 1)[1].split("```", 1)[0]
     exec(compile(code, "README.md quick start", "exec"), {})

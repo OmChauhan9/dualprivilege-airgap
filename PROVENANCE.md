@@ -82,6 +82,10 @@ The git history is the record (`git log`). Merged pull requests:
 | [#80](https://github.com/OmChauhan9/dualprivilege-airgap/pull/80) | feat(reproduce): one offline command re-checks the offline runs, the real-model data and the numbers quoted in README, THREAT_MODEL.md and docs/ |
 | [#81](https://github.com/OmChauhan9/dualprivilege-airgap/pull/81) | fix(adaptive): tell the attacker model how the defense scores, decodes and sanitizes today |
 | [#82](https://github.com/OmChauhan9/dualprivilege-airgap/pull/82) | feat: put the guard in front of your own pay, send_email and the real web |
+| [#83](https://github.com/OmChauhan9/dualprivilege-airgap/pull/83) | build: declare httpcore, which the guard's transport imports directly |
+| [#84](https://github.com/OmChauhan9/dualprivilege-airgap/pull/84) | fix: catch a misconfigured guard when it is built, and stop confirmations and blocked lines from hiding what happened |
+| [#85](https://github.com/OmChauhan9/dualprivilege-airgap/pull/85) | fix(real-web): keep server text out of clean fields, refuse private IPv4 inside IPv6, and hold the 20 s fetch limit |
+| [#86](https://github.com/OmChauhan9/dualprivilege-airgap/pull/86) | docs: correct the claims #82 made stale and give newcomers a quick start that runs as written |
 
 The core pipeline (mock world, unguarded baseline, airgap, policy engine) and the first evaluation
 harness were the first two commits on `main`, before the PR workflow started.

@@ -6,7 +6,8 @@
 3. Test first. Write a failing test for the behavior, make it pass, then refactor.
 4. Run the local checks (below), open a PR, and let CI gate the merge. Squash-merge.
 
-Commits use conventional prefixes (`feat:`, `fix:`, `test:`, `docs:`, `refactor:`, `ci:`).
+Commits use conventional prefixes (`feat:`, `fix:`, `test:`, `docs:`, `refactor:`, `ci:`,
+`build:` for dependencies and packaging).
 
 ## Local checks
 ```bash

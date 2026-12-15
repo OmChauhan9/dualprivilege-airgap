@@ -16,9 +16,11 @@ Each message is JSON:
 ```
 Event kinds are passed through unchanged:
 `agent_action` (unguarded only), `plan`, `fetch`, `sanitize`, `reader_output`, `policy`,
-`tainted_control_flow`, `answer`, `error`. They are the `AuditLog.emit` calls in
-`core/interpreter.py`, `core/policy.py`, `core/airgap.py` (`plan`, `error`) and
-`baseline/vulnerable_agent.py` (`agent_action`, `error`). Data is those keyword arguments.
+`tainted_control_flow`, `effect`, `answer`, `error`. They are the `AuditLog.emit` calls in
+`core/interpreter.py`, `core/policy.py`, `core/actions.py` (`effect`), `core/airgap.py` (`plan`,
+`error`) and `baseline/vulnerable_agent.py` (`agent_action`, `error`). Data is those keyword
+arguments. `effect` appears only when a developer function declined or its outcome is unknown,
+so a run in which every approved call succeeded has none.
 
 The stream opens with one pane-less `start` event naming the run and the model per role, so the UI
 can label the provider and show which models were used:
