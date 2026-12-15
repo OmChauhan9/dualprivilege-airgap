@@ -29,8 +29,9 @@ class Payment:
     is derived from the run id, the payee (ignoring letter case, as 0x addresses do) and the cent
     amount, and how many payments of that amount to that payee the run attempted before. The memo
     is left out: the planner writes it, and a retried run may word it differently, which must not
-    pay twice. So one key can come with a different memo; do not make the memo part of what your
-    provider compares on a reused key. It is stable only for the same payment under the same
+    pay twice. So one key can come with a different memo, or the payee in another letter case:
+    keep the memo out of what your provider compares on a reused key, and send the payee in one
+    letter case. It is stable only for the same payment under the same
     `run_id`: a run repeated with that `run_id` sends the same key for it. Not part of equality.
     """
 
