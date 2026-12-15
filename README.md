@@ -107,6 +107,11 @@ flowchart LR
   tracks taint, and enforces policy before any side effect.
 
 [`docs/architecture.md`](docs/architecture.md) has the full diagram, a component table and a walk-through.
+[`EXPLANATION_AND_THEORY.md`](EXPLANATION_AND_THEORY.md) explains the ideas behind the design: indirect prompt injection,
+the dual-LLM split, taint tracking, the policy engine, safe fetching and idempotency keys. It ends with
+references. [`WORKFLOW_AND_LIFECYCLE.md`](WORKFLOW_AND_LIFECYCLE.md) traces one `guard.run(...)` call stage
+by stage, with sequence diagrams for a paid invoice, an injected instruction, a refused redirect, a lie
+above the cap, an unknown payment outcome, a rejected plan and a refused private address.
 
 ### Page data never supplies the site or a payee address
 
