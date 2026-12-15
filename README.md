@@ -361,9 +361,11 @@ arguments, its idempotency key (`a.call.key`) and the exception (`a.exception`).
 `result.ledger`. `result.error` reads
 `OutcomeUnknown: pay 45.00 USD to 0x1ED6...AA01: outcome unknown (TimeoutError)`. The reply says
 the payment may or may not have happened. Check with your provider before you retry. A payment's
-key is derived from `run_id`, the payee, the amount in cents and the memo. An email's key is
-derived from `run_id`, the recipient, the subject and the body. Both also count how many identical
-calls the run made before. A run repeated with the same `run_id` sends the same key for the same
+key is derived from `run_id`, the payee and the amount in cents. The memo is left out, because the
+planner writes it and a retry may word it differently, so a reworded retry cannot pay twice. An
+email's key is derived from `run_id`, the recipient, the subject and the body, so two different
+messages are never merged; a retry that rewords the body can send twice. Both also count how many
+identical calls the run made before. A run repeated with the same `run_id` sends the same key for the same
 payment or email, so your provider can drop the duplicate. Without `run_id`, every run gets a
 random one.
 
