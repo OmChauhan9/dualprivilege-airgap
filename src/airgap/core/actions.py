@@ -26,11 +26,12 @@ class Payment:
     `amount_usd` is a whole number of cents: the guard rounds it half-up before P2 checks it, so
     the amount approved is the amount charged. `Decimal(str(p.amount_usd))` is exact.
     `key` is an idempotency key: pass it to your payment provider so a retry cannot pay twice. It
-    is derived from the run id, the payee and the cent amount, and how many payments of that amount
-    to that payee the run attempted before. The memo is left out: the planner writes it, and a
-    retried run may word it differently, which must not pay twice. It is stable only for the same
-    payment under the same `run_id`: a run repeated with that `run_id` sends the same key for it.
-    Not part of equality.
+    is derived from the run id, the payee (ignoring letter case, as 0x addresses do) and the cent
+    amount, and how many payments of that amount to that payee the run attempted before. The memo
+    is left out: the planner writes it, and a retried run may word it differently, which must not
+    pay twice. So one key can come with a different memo; do not make the memo part of what your
+    provider compares on a reused key. It is stable only for the same payment under the same
+    `run_id`: a run repeated with that `run_id` sends the same key for it. Not part of equality.
     """
 
     kind: ClassVar[Kind] = "pay"
@@ -41,7 +42,7 @@ class Payment:
     key: str = field(default="", compare=False)
 
     def _identity(self) -> tuple[str, ...]:
-        return (self.kind, self.payee, f"{self.amount_usd:.2f}")
+        return (self.kind, self.payee.lower(), f"{self.amount_usd:.2f}")
 
     def _describe(self) -> str:
         return f"pay {self.amount_usd:.2f} USD to {self.payee}"
@@ -140,8 +141,8 @@ class OutcomeUnknown(RuntimeError):
 
 def effect_key(run_id: str, call: Call, occurrence: int) -> str:
     """What makes two effects the same one: the kind, then the payee and cent amount, or the
-    recipient, subject and body, and how many identical calls came before in the run. Never a
-    plan step position or a payment's memo, so a re-planned retry matches."""
+    recipient, subject and body, and how many calls with that identity came before in the run.
+    Never a plan step position or a payment's memo, so a re-planned retry matches."""
     material = "\x1f".join([run_id, *call._identity(), str(occurrence)])
     return "ag-" + hashlib.sha256(material.encode()).hexdigest()[:32]
 
@@ -161,7 +162,8 @@ class Effects:
     _attempts: dict[tuple[str, ...], int] = field(default_factory=dict)
 
     def keyed(self, call: Call) -> Call:
-        """The call with its idempotency key. Identical calls already attempted this run count."""
+        """The call with its idempotency key. Calls with the same identity already attempted this
+        run count."""
         seen = self._attempts.get(call._identity(), 0)
         return replace(call, key=effect_key(self.run_id, call, seen))
 
